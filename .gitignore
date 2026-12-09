@@ -8,3 +8,4 @@ dist
 
 # Graphify (grafo local, se regenera)
 graphify-out/
+.claude/

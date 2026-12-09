@@ -1,6 +1,6 @@
 {
   "name": "@stealthmark/cli",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "CLI that scaffolds StealthMark middleware, checks agent manifests, and runs passive AI-readiness audits",
   "license": "Apache-2.0",
   "type": "module",
@@ -38,7 +38,7 @@
   },
   "author": "StealthMark Security Team <security@stealthmark.io>",
   "dependencies": {
-    "@stealthmark/core": "^0.1.7"
+    "@stealthmark/core": "^0.1.8"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

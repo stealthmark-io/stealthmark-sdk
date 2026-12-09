@@ -4,13 +4,27 @@
 // ═══════════════════════════════════════════════════════════════════
 
 import { createStealthMark, type StealthMarkConfig } from '@stealthmark/core';
-import { NEGOTIATED_CACHE_CONTROL, isManifestPath, meterAgentRequest, meterBlockedRequest, negotiatedVary } from './meter.js';
+import {
+  NEGOTIATED_CACHE_CONTROL,
+  isHostOrOriginAnomalous,
+  isManifestPath,
+  meterAgentRequest,
+  meterBlockedRequest,
+  negotiatedVary,
+  normalizeAllowedHosts,
+  normalizeHeadersRecord,
+  normalizeRequestPath,
+  tryBlockExpressBrotli,
+} from './meter.js';
 
 export interface ExpressRequestLike {
   method?: string;
   url?: string;
   path?: string;
   secure?: boolean;
+  /** Client address as Express resolves it (it follows the app's `trust proxy` setting). */
+  ip?: string;
+  socket?: { remoteAddress?: string };
   headers: Record<string, string | string[] | undefined>;
 }
 
@@ -37,21 +51,32 @@ function markNegotiated(res: ExpressResponseLike): void {
  */
 export function stealthmarkExpress(config: StealthMarkConfig) {
   const sm = createStealthMark(config);
+  const allowedHosts = normalizeAllowedHosts(config.allowedHosts);
 
   return function stealthmarkMiddleware(
     req: ExpressRequestLike,
     res: ExpressResponseLike,
     next: ExpressNextFunction
   ): void {
-    const rawPath = req.path || req.url || '/';
-    const pathOnly = rawPath.split('?')[0];
-
-    const headersRecord: Record<string, string> = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (value !== undefined) {
-        headersRecord[key.toLowerCase()] = Array.isArray(value) ? value[0] : value;
-      }
+    const headersRecord = normalizeHeadersRecord(req.headers);
+    if (tryBlockExpressBrotli(headersRecord, res)) {
+      return;
     }
+
+    const rawPath = req.path || req.url || '/';
+    const normalized = normalizeRequestPath(rawPath);
+    if (normalized.blocked || isHostOrOriginAnomalous(req.headers, allowedHosts)) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).send(
+        JSON.stringify({
+          error: 'malformed_or_rebinding_request',
+          anomaly: normalized.anomaly ?? 'HOST_ORIGIN_DNS_REBINDING_CVE_2026_76807',
+        })
+      );
+      return;
+    }
+    const pathOnly = normalized.pathOnly;
 
     const agentDetection = sm.detect(headersRecord);
     const isWellKnown = isManifestPath(pathOnly);
@@ -72,7 +97,7 @@ export function stealthmarkExpress(config: StealthMarkConfig) {
       return;
     }
 
-    meterAgentRequest(sm, headersRecord, agentDetection, pathOnly, req.method);
+    meterAgentRequest(sm, headersRecord, agentDetection, pathOnly, req.method, req.ip ?? req.socket?.remoteAddress);
 
     // 1. Intercept well-known paths or agent requests on root
     if (servesManifest) {

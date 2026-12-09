@@ -3,6 +3,8 @@
 // Lightweight client for GET /api/v2/audit (Passive Readiness Auditor)
 // ═══════════════════════════════════════════════════════════════════
 
+import { SAFE_OUTBOUND_ACCEPT_ENCODING } from '@stealthmark/core';
+
 export interface AuditCheckItem {
   id: string;
   title: string;
@@ -196,7 +198,7 @@ export function formatMarkdownReport(report: AuditReport): string {
   let md = `# StealthMark Readiness Audit Report: ${domain}\n\n`;
   md += `> Audited on: **${dateFormatted}**  \n`;
   md += `> Status breakdown: **${summary.counts.pass} Pass**, **${summary.counts.warn} Warn**, **${summary.counts.fail} Fail**, **${summary.counts.info} Info**  \n`;
-  md += `> Scoring policy: *Counts only — no arbitrary 0–100 score assigned.*\n\n`;
+  md += `> Scoring policy: *Deterministic count-based grading derived directly from pass, warn, and fail counts.*\n\n`;
 
   md += `## Summary by Section\n\n`;
   md += `| Section | Pass | Warn | Fail | Info |\n`;
@@ -252,7 +254,8 @@ export async function runAudit(target: string, options: AuditOptions = {}): Prom
       method: 'GET',
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'StealthMarkCLI/0.1.7 (+https://stealthmark.io)',
+        'User-Agent': 'StealthMarkCLI/0.1.8 (+https://stealthmark.io)',
+        'Accept-Encoding': SAFE_OUTBOUND_ACCEPT_ENCODING,
       },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });

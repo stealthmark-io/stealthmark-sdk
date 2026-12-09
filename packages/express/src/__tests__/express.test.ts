@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import {
+  BROTLI_BLOCK_BODY,
+  BROTLI_BLOCK_STATUS,
+  SAFE_OUTBOUND_ACCEPT_ENCODING,
+} from '@stealthmark/core';
 import { stealthmarkExpress, type ExpressResponseLike } from '../express.js';
 import { stealthmarkFastify, type FastifyReplyLike } from '../fastify.js';
 import { negotiatedVary } from '../meter.js';
@@ -465,6 +470,68 @@ describe('@stealthmark/express — usage metering', () => {
       });
     });
   });
+
+  describe('per-client cap', () => {
+    const capped = { ...config, maxAgentEventsPerClientPerHour: 1 };
+    const headers = { 'user-agent': 'GPTBot/1.0' };
+
+    async function eventTypes(): Promise<unknown[]> {
+      return (await ingestedEvents()).map((event) => event.event_type);
+    }
+
+    it('express: keys the cap on req.ip', async () => {
+      const middleware = stealthmarkExpress(capped);
+      for (const ip of ['203.0.113.7', '203.0.113.7', '203.0.113.8']) {
+        middleware({ path: '/a', headers, ip } as never, expressRes() as never, vi.fn());
+      }
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped', 'agent_request']);
+    });
+
+    it('express: falls back to the socket address', async () => {
+      const middleware = stealthmarkExpress(capped);
+      for (const remoteAddress of ['203.0.113.7', '203.0.113.7', '203.0.113.8']) {
+        middleware({ path: '/a', headers, socket: { remoteAddress } } as never, expressRes() as never, vi.fn());
+      }
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped', 'agent_request']);
+    });
+
+    it('express: a forged X-Forwarded-For does not open a new bucket by default', async () => {
+      const middleware = stealthmarkExpress(capped);
+      for (const forged of ['198.51.100.1', '198.51.100.2']) {
+        middleware(
+          { path: '/a', headers: { ...headers, 'x-forwarded-for': forged }, ip: '203.0.113.7' } as never,
+          expressRes() as never,
+          vi.fn()
+        );
+      }
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped']);
+    });
+
+    it('express: uses the last X-Forwarded-For hop with trustForwardedFor', async () => {
+      const middleware = stealthmarkExpress({ ...capped, trustForwardedFor: true });
+      for (const forwarded of ['198.51.100.1, 203.0.113.7', '198.51.100.2, 203.0.113.7', '198.51.100.1, 203.0.113.8']) {
+        middleware(
+          { path: '/a', headers: { ...headers, 'x-forwarded-for': forwarded }, ip: '192.0.2.1' } as never,
+          expressRes() as never,
+          vi.fn()
+        );
+      }
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped', 'agent_request']);
+    });
+
+    it('fastify: keys the cap on request.ip', async () => {
+      const hook = stealthmarkFastify(capped);
+      for (const ip of ['203.0.113.7', '203.0.113.7', '203.0.113.8']) {
+        hook({ url: '/a', method: 'GET', headers, ip } as never, fastifyReply() as never, vi.fn());
+      }
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped', 'agent_request']);
+    });
+  });
 });
 
 describe('@stealthmark/express — agentPolicy "manifest"', () => {
@@ -613,6 +680,253 @@ describe('@stealthmark/express — caching of negotiated responses', () => {
 
     it('leaves Vary: * as it is', () => {
       expect(negotiatedVary('*')).toBe('*');
+    });
+  });
+
+  describe('CVE-2026-111497 inbound brotli payload guard', () => {
+    const baseConfig = { siteName: 'BrotliGuardTest' };
+
+    describe('Express', () => {
+      it.each(['br', 'gzip, br', 'x-brotli'])(
+        'blocks inbound brotli payload (%s) with 415 and does not invoke next()',
+        (encoding) => {
+          const sent: Record<string, string> = {};
+          let statusCode = 0;
+          let body = '';
+          const res = {
+            setHeader: vi.fn((k: string, v: string) => {
+              sent[k.toLowerCase()] = v;
+            }),
+            status: vi.fn((code: number) => {
+              statusCode = code;
+              return res;
+            }),
+            send: vi.fn((b: string) => {
+              body = b;
+            }),
+          };
+          const next = vi.fn();
+          const middleware = stealthmarkExpress(baseConfig);
+
+          middleware(
+            {
+              path: '/api/upload',
+              headers: {
+                host: 'api.acme.com',
+                'content-encoding': encoding,
+              },
+            },
+            res as unknown as ExpressResponseLike,
+            next
+          );
+
+          expect(next).not.toHaveBeenCalled();
+          expect(statusCode).toBe(BROTLI_BLOCK_STATUS);
+          expect(sent['content-type']).toBe('application/json; charset=utf-8');
+          expect(sent['accept-encoding']).toBe(SAFE_OUTBOUND_ACCEPT_ENCODING);
+          expect(sent['cache-control']).toBe('no-store');
+          expect(JSON.parse(body)).toEqual(BROTLI_BLOCK_BODY);
+        }
+      );
+
+      it('allows safe gzip encoding to pass normally to next()', () => {
+        const sent: Record<string, string> = {};
+        const res = {
+          setHeader: vi.fn((k: string, v: string) => {
+            sent[k.toLowerCase()] = v;
+          }),
+          status: vi.fn(() => res),
+          send: vi.fn(),
+        };
+        const next = vi.fn();
+        const middleware = stealthmarkExpress(baseConfig);
+
+        middleware(
+          {
+            path: '/api/upload',
+            headers: {
+              host: 'api.acme.com',
+              'content-encoding': 'gzip',
+            },
+          },
+          res as unknown as ExpressResponseLike,
+          next
+        );
+
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(res.status).not.toHaveBeenCalledWith(415);
+      });
+    });
+
+    describe('Fastify', () => {
+      it.each(['br', 'gzip, br', 'x-brotli'])(
+        'blocks inbound brotli payload (%s) with 415 and does not invoke done()',
+        (encoding) => {
+          const sent: Record<string, string> = {};
+          let statusCode = 0;
+          let payloadSent: unknown = null;
+          const reply = {
+            header: vi.fn((k: string, v: string) => {
+              sent[k.toLowerCase()] = v;
+              return reply;
+            }),
+            code: vi.fn((code: number) => {
+              statusCode = code;
+              return reply;
+            }),
+            send: vi.fn((payload: unknown) => {
+              payloadSent = payload;
+              return reply;
+            }),
+          };
+          const done = vi.fn();
+          const hook = stealthmarkFastify(baseConfig);
+
+          hook(
+            {
+              url: '/api/upload',
+              headers: {
+                host: 'api.acme.com',
+                'content-encoding': encoding,
+              },
+            },
+            reply as unknown as FastifyReplyLike,
+            done
+          );
+
+          expect(done).not.toHaveBeenCalled();
+          expect(statusCode).toBe(BROTLI_BLOCK_STATUS);
+          expect(sent['content-type']).toBe('application/json; charset=utf-8');
+          expect(sent['accept-encoding']).toBe(SAFE_OUTBOUND_ACCEPT_ENCODING);
+          expect(sent['cache-control']).toBe('no-store');
+          expect(payloadSent).toEqual(BROTLI_BLOCK_BODY);
+        }
+      );
+
+      it('allows safe gzip encoding to pass normally to done()', () => {
+        const sent: Record<string, string> = {};
+        const reply = {
+          header: vi.fn((k: string, v: string) => {
+            sent[k.toLowerCase()] = v;
+            return reply;
+          }),
+          code: vi.fn(() => reply),
+          send: vi.fn(() => reply),
+        };
+        const done = vi.fn();
+        const hook = stealthmarkFastify(baseConfig);
+
+        hook(
+          {
+            url: '/api/upload',
+            headers: {
+              host: 'api.acme.com',
+              'content-encoding': 'gzip',
+            },
+          },
+          reply as unknown as FastifyReplyLike,
+          done
+        );
+
+        expect(done).toHaveBeenCalledTimes(1);
+        expect(reply.code).not.toHaveBeenCalledWith(415);
+      });
+    });
+  });
+
+  describe('CVE-2026-126755 parser differential & CVE-2026-76807 DNS rebinding guards', () => {
+    it('normalizes percent-encoded and double-slashed manifest paths before routing in Express and Fastify', () => {
+      for (const encodedPath of [
+        '/%2ewell-known/agent%2ejson',
+        '///.well-known//agent.json/',
+        '/api/agent%2dmanifest',
+      ]) {
+        const expRes = runExpress({ siteName: 'Norm' }, encodedPath, {});
+        expect(expRes.res.status).toHaveBeenCalledWith(200);
+        expect(expRes.next).not.toHaveBeenCalled();
+
+        const fastRes = runFastify({ siteName: 'Norm' }, encodedPath, {});
+        expect(fastRes.reply.code).toHaveBeenCalledWith(200);
+        expect(fastRes.done).not.toHaveBeenCalled();
+      }
+    });
+
+    it('blocks NUL byte injection, malformed percent-encoding, and loopback DNS rebinding with 400', () => {
+      for (const badPath of ['/api/data%00.json', '/api/%E0%A4%A']) {
+        const expBad = runExpress({ siteName: 'Norm' }, badPath, {});
+        expect(expBad.res.status).toHaveBeenCalledWith(400);
+        expect(expBad.next).not.toHaveBeenCalled();
+
+        const fastBad = runFastify({ siteName: 'Norm' }, badPath, {});
+        expect(fastBad.reply.code).toHaveBeenCalledWith(400);
+        expect(fastBad.done).not.toHaveBeenCalled();
+      }
+
+      const rebindHeaders = {
+        host: '127.0.0.1:3001',
+        origin: 'https://evil.attacker.invalid',
+      };
+      const expRebind = runExpress({ siteName: 'Norm' }, '/api/test', rebindHeaders);
+      expect(expRebind.res.status).toHaveBeenCalledWith(400);
+      expect(expRebind.next).not.toHaveBeenCalled();
+
+      const fastRebind = runFastify({ siteName: 'Norm' }, '/api/test', rebindHeaders);
+      expect(fastRebind.reply.code).toHaveBeenCalledWith(400);
+      expect(fastRebind.done).not.toHaveBeenCalled();
+
+      // Origin: null from a sandboxed iframe against loopback must also be rejected
+      const nullOriginHeaders = { host: '127.0.0.1:3001', origin: 'null' };
+      expect(runExpress({ siteName: 'Norm' }, '/api/test', nullOriginHeaders).res.status).toHaveBeenCalledWith(400);
+      expect(runFastify({ siteName: 'Norm' }, '/api/test', nullOriginHeaders).reply.code).toHaveBeenCalledWith(400);
+
+      // IPv6 loopback with Origin: null or foreign Origin
+      const ipv6NullHeaders = { host: '[::1]:3001', origin: 'null' };
+      expect(runExpress({ siteName: 'Norm' }, '/api/test', ipv6NullHeaders).res.status).toHaveBeenCalledWith(400);
+      expect(runFastify({ siteName: 'Norm' }, '/api/test', ipv6NullHeaders).reply.code).toHaveBeenCalledWith(400);
+
+      // Genuine DNS rebinding (attacker Host + matching attacker Origin) blocked when allowedHosts is configured
+      const strictConfig = { siteName: 'Norm', allowedHosts: ['127.0.0.1:3001', 'localhost:3001', '[::1]:3001'] };
+      const dnsRebindHeaders = { host: 'rebind.attacker.invalid:3001', origin: 'http://rebind.attacker.invalid:3001' };
+      expect(runExpress(strictConfig, '/api/test', dnsRebindHeaders).res.status).toHaveBeenCalledWith(400);
+      expect(runFastify(strictConfig, '/api/test', dnsRebindHeaders).reply.code).toHaveBeenCalledWith(400);
+
+      // Missing Host fails closed when allowedHosts is configured
+      expect(runExpress(strictConfig, '/api/test', {}).res.status).toHaveBeenCalledWith(400);
+      expect(runFastify(strictConfig, '/api/test', {}).reply.code).toHaveBeenCalledWith(400);
+
+      // Allowed host passes through normally (including bare IPv6 '::1' in allowedHosts)
+      const allowedHeaders = { host: '127.0.0.1:3001', origin: 'http://127.0.0.1:3001' };
+      const expOk = runExpress(strictConfig, '/api/test', allowedHeaders);
+      expect(expOk.next).toHaveBeenCalledTimes(1);
+      const fastOk = runFastify(strictConfig, '/api/test', allowedHeaders);
+      expect(fastOk.done).toHaveBeenCalledTimes(1);
+
+      const ipv6AllowCfg = { siteName: 'Norm', allowedHosts: ['::1'] };
+      expect(runExpress(ipv6AllowCfg, '/api/test', { host: '[::1]:3001' }).next).toHaveBeenCalledTimes(1);
+      expect(runFastify(ipv6AllowCfg, '/api/test', { host: '[::1]:3001' }).done).toHaveBeenCalledTimes(1);
+
+      // Legitimate encoded percent literals (%25) must NOT trigger MALFORMED_URI_ENCODING
+      for (const pctPath of ['/discounts/50%25-off', '/items/100%25']) {
+        expect(runExpress({ siteName: 'Norm' }, pctPath, {}).next).toHaveBeenCalledTimes(1);
+        expect(runFastify({ siteName: 'Norm' }, pctPath, {}).done).toHaveBeenCalledTimes(1);
+      }
+
+      // Non-canonical IPv4 and expanded/wildcard loopback variants must be blocked
+      for (const badHost of ['2130706433', '127.1', '127.0.0.01', '127.0.0.0x1', '']) {
+        expect(runExpress({ siteName: 'Norm' }, '/api/test', { host: badHost }).res.status).toHaveBeenCalledWith(400);
+      }
+      for (const loopbackHost of ['sub.localhost:3001', 'localhost.:3001', '[0:0:0:0:0:0:0:1]:3001', '[::ffff:127.0.0.1]:3001']) {
+        expect(
+          runExpress({ siteName: 'Norm' }, '/api/test', { host: loopbackHost, origin: 'https://evil.invalid' }).res.status
+        ).toHaveBeenCalledWith(400);
+      }
+      // Duplicate Origin array cannot bypass loopback guard
+      expect(
+        runExpress({ siteName: 'Norm' }, '/api/test', {
+          host: '127.0.0.1:3001',
+          origin: ['http://localhost:3000/x', 'https://evil.invalid'] as unknown as string,
+        }).res.status
+      ).toHaveBeenCalledWith(400);
     });
   });
 });

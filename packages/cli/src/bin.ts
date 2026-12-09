@@ -11,7 +11,7 @@ import { runAudit } from './commands/audit.js';
 import { runSkillAudit } from './commands/skill-audit.js';
 import { runLocalDoctorV5, runPdfInspector } from './commands/doctor-v5.js';
 
-const VERSION = '5.1.0';
+const VERSION = '0.1.8';
 
 function printHelp() {
   console.log(`

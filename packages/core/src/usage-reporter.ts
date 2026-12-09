@@ -11,6 +11,7 @@ import type {
   UsageReporterOptions,
   UsageStats,
 } from './types.js';
+import { SAFE_OUTBOUND_ACCEPT_ENCODING } from './encoding-guard.js';
 
 export const DEFAULT_USAGE_ENDPOINT = 'https://api.stealthmark.io';
 
@@ -121,8 +122,8 @@ export function checkApiKey(apiKey: string | undefined): ApiKeyCheck {
 }
 
 function normalizeEvent(event: UsageEvent): UsageEvent {
-  const isBlocked = event.event_type === 'agent_blocked';
-  const minUnits = isBlocked ? 0 : 1;
+  const isFree = event.event_type === 'agent_blocked' || event.event_type === 'agent_capped';
+  const minUnits = isFree ? 0 : 1;
   const requested = event.units;
   const units = typeof requested === 'number' && Number.isInteger(requested) && requested >= minUnits ? requested : minUnits;
   return {
@@ -276,7 +277,11 @@ export function createUsageReporter(options: UsageReporterOptions): UsageReporte
       try {
         response = await fetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+            'Accept-Encoding': SAFE_OUTBOUND_ACCEPT_ENCODING,
+          },
           body: payload,
           signal: requestSignal(),
         });

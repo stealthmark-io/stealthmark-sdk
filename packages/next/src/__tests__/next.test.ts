@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { createHmac, randomBytes } from 'node:crypto';
+import {
+  BROTLI_BLOCK_BODY,
+  BROTLI_BLOCK_STATUS,
+  SAFE_OUTBOUND_ACCEPT_ENCODING,
+} from '@stealthmark/core';
 import { stealthmark, withStealthMark } from '../middleware.js';
 
 // ═══════════════════════════════════════════════════════════════════
@@ -416,6 +421,50 @@ describe('stealthmark usage metering', () => {
       });
     });
   });
+
+  describe('per-client cap', () => {
+    const capped = { ...config, maxAgentEventsPerClientPerHour: 1 };
+    const agent = { 'user-agent': 'GPTBot/1.0' };
+
+    async function eventTypes(): Promise<unknown[]> {
+      return (await ingestedEvents()).map((event) => event.event_type);
+    }
+
+    it('bills up to the cap per client and reports the rest as agent_capped when X-Forwarded-For is trusted', async () => {
+      const mw = stealthmark({ ...capped, trustForwardedFor: true });
+      await mw(request('/a', { ...agent, 'x-forwarded-for': '203.0.113.7' }));
+      await mw(request('/b', { ...agent, 'x-forwarded-for': '203.0.113.7' }));
+      await mw(request('/c', { ...agent, 'x-forwarded-for': '203.0.113.8' }));
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped', 'agent_request']);
+    });
+
+    it('does not let a forged first X-Forwarded-For hop open a new bucket', async () => {
+      const mw = withStealthMark(() => new Response('ok'), { ...capped, trustForwardedFor: true });
+      await mw(request('/a', { ...agent, 'x-forwarded-for': '198.51.100.1, 203.0.113.7' }));
+      await mw(request('/b', { ...agent, 'x-forwarded-for': '198.51.100.2, 203.0.113.7' }));
+
+      expect(await eventTypes()).toEqual(['agent_request', 'agent_capped']);
+    });
+
+    it('ignores X-Forwarded-For by default: all clients share one bucket with ten times the cap', async () => {
+      const mw = stealthmark(capped);
+      for (let i = 0; i < 11; i += 1) {
+        await mw(request('/a', { ...agent, 'x-forwarded-for': `203.0.113.${i}` }));
+      }
+
+      const types = await eventTypes();
+      expect(types.slice(0, 10)).toEqual(new Array(10).fill('agent_request'));
+      expect(types[10]).toBe('agent_capped');
+    });
+
+    it('leaves free agent_blocked events out of the cap', async () => {
+      const mw = stealthmark({ ...capped, trustForwardedFor: true, agentPolicy: 'block' });
+      for (let i = 0; i < 3; i += 1) await mw(request('/a', { ...agent, 'x-forwarded-for': '203.0.113.7' }));
+
+      expect(await eventTypes()).toEqual(['agent_blocked', 'agent_blocked', 'agent_blocked']);
+    });
+  });
 });
 
 describe('withStealthMark typing', () => {
@@ -654,5 +703,130 @@ describe('dotfile policy', () => {
   it('falls back to 403 when the request has no host to put in the fixture', async () => {
     const mw = stealthmark({ siteName: 'Shop', dotfiles: 'synthetic_fixture', canaryKey });
     expect(expectResponse(await mw(request('/.env', {}))).status).toBe(403);
+  });
+
+  it('flags October 2026 Cisco ASA WebVPN and WordPress plugin exploit waves in evaluateAgentBehavior', async () => {
+    const { evaluateAgentBehavior } = await import('../october-shield.js');
+    const cisco = evaluateAgentBehavior('/+CSCOE+/logon.html', new Headers());
+    expect(cisco.classification).toBe('MALICIOUS_AGENT_BOTNET');
+    expect(cisco.matchedSignatures).toContain('CISCO_ASA_FTD_WEBVPN_DOS_CVE_2026_76418');
+
+    const wp = evaluateAgentBehavior('/wp-admin/admin-ajax.php?action=uo_login_action&email=admin', new Headers());
+    expect(wp.classification).toBe('MALICIOUS_AGENT_BOTNET');
+    expect(wp.matchedSignatures).toContain('WP_CRITICAL_PLUGIN_EXPLOIT_WAVE_CVE_2026_118235_119096');
+  });
+
+  describe('CVE-2026-111497 inbound brotli payload blocking (HTTP 415)', () => {
+    const config = { siteName: 'Test Brotli Next' };
+
+    it.each(['br', 'gzip, br', 'x-brotli'])(
+      'stealthmark(): blocks inbound brotli payload (%s) with status 415',
+      async (encoding) => {
+        const headers = new Headers();
+        headers.set('host', 'example.com');
+        headers.set('content-encoding', encoding);
+        const req = {
+          headers,
+          nextUrl: { pathname: '/api/upload' },
+          method: 'POST',
+        };
+
+        const mw = stealthmark(config);
+        const res = await mw(req);
+        expect(res).toBeDefined();
+        expect(res?.status).toBe(BROTLI_BLOCK_STATUS);
+        expect(res?.headers.get('content-type')).toBe('application/json; charset=utf-8');
+        expect(res?.headers.get('accept-encoding')).toBe(SAFE_OUTBOUND_ACCEPT_ENCODING);
+        expect(res?.headers.get('cache-control')).toBe('no-store');
+
+        const body = await res?.json();
+        expect(body).toEqual(BROTLI_BLOCK_BODY);
+      }
+    );
+
+    it('withStealthMark(): blocks inbound brotli payload with 415 before handler runs', async () => {
+      const handler = vi.fn(() => new Response('ok'));
+      const mw = withStealthMark(handler, config);
+
+      const headers = new Headers();
+      headers.set('host', 'example.com');
+      headers.set('content-encoding', 'br');
+      const req = {
+        headers,
+        nextUrl: { pathname: '/api/upload' },
+        method: 'POST',
+      };
+
+      const res = await mw(req);
+      expect(handler).not.toHaveBeenCalled();
+      expect(res?.status).toBe(415);
+      expect(res?.headers.get('accept-encoding')).toBe(SAFE_OUTBOUND_ACCEPT_ENCODING);
+      const body = await res?.json();
+      expect(body).toEqual(BROTLI_BLOCK_BODY);
+    });
+
+    it('allows normal gzip requests without 415 block', async () => {
+      const handler = vi.fn(() => new Response('ok'));
+      const mw = withStealthMark(handler, config);
+
+      const headers = new Headers();
+      headers.set('host', 'example.com');
+      headers.set('content-encoding', 'gzip');
+      const req = {
+        headers,
+        nextUrl: { pathname: '/api/upload' },
+        method: 'POST',
+      };
+
+      const res = await mw(req);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(res?.status).toBe(200);
+    });
+  });
+
+  describe('allowedHosts & DNS-rebinding guard parity with @stealthmark/core', () => {
+    it('enforces allowedHosts and blocks loopback Origin: null in stealthmark() and withStealthMark()', async () => {
+      const cfg = { siteName: 'NextGuard', reportUsage: false, allowedHosts: ['app.example.com', '127.0.0.1:3000'] };
+      const mw = stealthmark(cfg);
+      const handler = vi.fn(() => new Response('ok'));
+      const wrapped = withStealthMark(handler, cfg);
+
+      const rebindReq = {
+        headers: new Headers({ host: 'rebind.attacker.invalid:3000', origin: 'http://rebind.attacker.invalid:3000' }),
+        nextUrl: { pathname: '/api/data' },
+        method: 'GET',
+      };
+      expect((await mw(rebindReq))?.status).toBe(400);
+      expect((await wrapped(rebindReq))?.status).toBe(400);
+      expect(handler).not.toHaveBeenCalled();
+
+      const nullOriginReq = {
+        headers: new Headers({ host: '127.0.0.1:3000', origin: 'null' }),
+        nextUrl: { pathname: '/api/data' },
+        method: 'GET',
+      };
+      expect((await mw(nullOriginReq))?.status).toBe(400);
+      expect((await wrapped(nullOriginReq))?.status).toBe(400);
+
+      const okReq = {
+        headers: new Headers({ host: 'app.example.com', origin: 'https://app.example.com' }),
+        nextUrl: { pathname: '/api/data' },
+        method: 'GET',
+      };
+      expect(await mw(okReq)).toBeUndefined();
+      const wrappedOk = await wrapped(okReq);
+      expect(wrappedOk?.status).toBe(200);
+      expect(handler).toHaveBeenCalledTimes(1);
+
+      // Path normalization parity with @stealthmark/core (double-encoded NUL, //dotfile, malformed %, %25 literals, encoded manifest)
+      const baseMw = stealthmark({ siteName: 'NextNorm', reportUsage: false });
+      expect((await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '/%2500' }, method: 'GET' }))?.status).toBe(400);
+      expect((await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '/api/%ZZ' }, method: 'GET' }))?.status).toBe(400);
+      expect((await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '//.env' }, method: 'GET' }))?.status).toBe(403);
+      expect(await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '/discounts/50%25-off' }, method: 'GET' })).toBeUndefined();
+      expect(await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '/items/100%25' }, method: 'GET' })).toBeUndefined();
+      expect((await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '/%2ewell-known/agent%2ejson' }, method: 'GET' }))?.status).toBe(200);
+      expect((await baseMw({ headers: new Headers({ host: 'app.example.com' }), nextUrl: { pathname: '///.well-known//agent.json/' }, method: 'GET' }))?.status).toBe(200);
+    });
   });
 });

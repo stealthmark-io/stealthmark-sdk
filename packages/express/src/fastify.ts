@@ -4,13 +4,26 @@
 // ═══════════════════════════════════════════════════════════════════
 
 import { createStealthMark, type StealthMarkConfig } from '@stealthmark/core';
-import { NEGOTIATED_CACHE_CONTROL, isManifestPath, meterAgentRequest, meterBlockedRequest, negotiatedVary } from './meter.js';
+import {
+  NEGOTIATED_CACHE_CONTROL,
+  isHostOrOriginAnomalous,
+  isManifestPath,
+  meterAgentRequest,
+  meterBlockedRequest,
+  negotiatedVary,
+  normalizeAllowedHosts,
+  normalizeHeadersRecord,
+  normalizeRequestPath,
+  tryBlockFastifyBrotli,
+} from './meter.js';
 
 export interface FastifyRequestLike {
   method?: string;
   url?: string;
   protocol?: string;
   hostname?: string;
+  /** Client address as Fastify resolves it (it follows the server's `trustProxy` option). */
+  ip?: string;
   headers: Record<string, string | string[] | undefined>;
 }
 
@@ -37,21 +50,31 @@ function markNegotiated(reply: FastifyReplyLike): void {
  */
 export function stealthmarkFastify(config: StealthMarkConfig) {
   const sm = createStealthMark(config);
+  const allowedHosts = normalizeAllowedHosts(config.allowedHosts);
 
   return function stealthmarkPreHandler(
     request: FastifyRequestLike,
     reply: FastifyReplyLike,
     done: FastifyHookDone
   ): void {
-    const rawPath = request.url || '/';
-    const pathOnly = rawPath.split('?')[0];
-
-    const headersRecord: Record<string, string> = {};
-    for (const [key, value] of Object.entries(request.headers)) {
-      if (value !== undefined) {
-        headersRecord[key.toLowerCase()] = Array.isArray(value) ? value[0] : value;
-      }
+    const headersRecord = normalizeHeadersRecord(request.headers);
+    if (tryBlockFastifyBrotli(headersRecord, reply)) {
+      return;
     }
+
+    const rawPath = request.url || '/';
+    const normalized = normalizeRequestPath(rawPath);
+    if (normalized.blocked || isHostOrOriginAnomalous(request.headers, allowedHosts)) {
+      reply
+        .header('Content-Type', 'application/json; charset=utf-8')
+        .header('Cache-Control', 'no-store');
+      reply.code(400).send({
+        error: 'malformed_or_rebinding_request',
+        anomaly: normalized.anomaly ?? 'HOST_ORIGIN_DNS_REBINDING_CVE_2026_76807',
+      });
+      return;
+    }
+    const pathOnly = normalized.pathOnly;
 
     const agentDetection = sm.detect(headersRecord);
     const isWellKnown = isManifestPath(pathOnly);
@@ -71,7 +94,7 @@ export function stealthmarkFastify(config: StealthMarkConfig) {
       return;
     }
 
-    meterAgentRequest(sm, headersRecord, agentDetection, pathOnly, request.method);
+    meterAgentRequest(sm, headersRecord, agentDetection, pathOnly, request.method, request.ip);
 
     if (servesManifest) {
       reply

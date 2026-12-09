@@ -221,10 +221,15 @@ function resolveSkillSpectorBinary(): string | null {
   }
 
   try {
+    const locator = process.platform === 'win32' ? 'where' : 'which';
     const out = child_process
-      .execSync('which skillspector', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 })
-      .trim();
-    if (out && fs.existsSync(out)) {
+      .execFileSync(locator, ['skillspector'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 })
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (out && fs.existsSync(out) && fs.statSync(out).isFile()) {
+      if (process.platform !== 'win32') {
+        fs.accessSync(out, fs.constants.X_OK);
+      }
       return out;
     }
   } catch {

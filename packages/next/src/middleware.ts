@@ -19,10 +19,24 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 
-import { buildEventMetadata, createStealthMark, resolveAgentIdentifier, resolveRequestHost } from '@stealthmark/core';
-import type { DetectionResult, StealthMarkConfig, StealthMarkInstance } from '@stealthmark/core';
+import {
+  buildEventMetadata,
+  canonicalizePathname,
+  createStealthMark,
+  isHostOrOriginAnomalous,
+  normalizeAllowedHosts,
+  normalizeRequestPath,
+  resolveAgentIdentifier,
+  resolveClientAddress,
+  resolveRequestHost,
+  BROTLI_BLOCK_BODY,
+  BROTLI_BLOCK_STATUS,
+  SAFE_OUTBOUND_ACCEPT_ENCODING,
+} from '@stealthmark/core';
+import type { DetectionResult, NormalizedAllowedHost, StealthMarkConfig, StealthMarkInstance } from '@stealthmark/core';
 import { canaryFixtureFor, createCanarySigner, isDotfilePath } from './canary.js';
 import type { CanarySigner, DotfilePolicy } from './canary.js';
+import { evaluateAgentBehavior, sanitizeAndNormalizeRequest } from './october-shield.js';
 
 /** StealthMark SDK configuration plus the Next.js-only dotfile policy. */
 export type StealthMarkNextConfig = StealthMarkConfig & {
@@ -35,7 +49,7 @@ export type StealthMarkNextConfig = StealthMarkConfig & {
 /** Minimal type for Next.js request (avoids hard dependency on next types) */
 export interface NextLikeRequest {
   headers: Headers;
-  nextUrl?: { pathname: string };
+  nextUrl?: { pathname: string; search?: string };
   url?: string;
   method?: string;
 }
@@ -71,6 +85,89 @@ const NEGOTIATED_VARY = 'accept, user-agent, x-stealthmark-agent';
 const CANARY_KEY_WARNING =
   '[stealthmark] dotfiles: "synthetic_fixture" needs a valid Canary key (canaryKey or STEALTHMARK_CANARY_KEY); /.env and /.git/ answer 403 instead.';
 
+interface PerimeterEvaluation {
+  blockedResponse?: Response;
+  pathname: string;
+  normalizedPath: string;
+}
+
+function evaluatePerimeterOrBlock(
+  request: NextLikeRequest,
+  allowedHosts: readonly NormalizedAllowedHost[]
+): PerimeterEvaluation {
+  let parsedUrl: URL | null = null;
+  if (request.url) {
+    try {
+      parsedUrl = new URL(request.url, 'http://localhost');
+    } catch {
+      parsedUrl = null;
+    }
+  }
+  const pathname = request.nextUrl?.pathname ?? parsedUrl?.pathname ?? '/';
+  const rawSearch = request.nextUrl?.search ?? parsedUrl?.search ?? '';
+  const rawPathAndSearch = rawSearch ? `${pathname}${rawSearch}` : pathname;
+  const rawHost = request.headers.get('host') ?? '';
+  const pathNorm = normalizeRequestPath(pathname);
+  const norm = sanitizeAndNormalizeRequest(rawPathAndSearch, rawHost);
+  const hostAnomalous = isHostOrOriginAnomalous(request.headers, allowedHosts);
+  if (pathNorm.blocked || norm.isBlocked || hostAnomalous) {
+    const anomalies = [...norm.anomalies];
+    if (pathNorm.anomaly && !anomalies.includes(pathNorm.anomaly)) {
+      anomalies.push(pathNorm.anomaly);
+    }
+    if (hostAnomalous && !anomalies.includes('HOST_ORIGIN_DNS_REBINDING_CVE_2026_76807')) {
+      anomalies.push('HOST_ORIGIN_DNS_REBINDING_CVE_2026_76807');
+    }
+    return {
+      pathname,
+      normalizedPath: pathNorm.pathOnly,
+      blockedResponse: new Response(
+        JSON.stringify({ error: 'Blocked by StealthMark Edge Shield', anomalies }),
+        { status: 400, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } }
+      ),
+    };
+  }
+
+  const canonicalPath = canonicalizePathname(pathNorm.pathOnly);
+  const qIdx = norm.normalizedPath.indexOf('?');
+  const normalizedSearch = qIdx >= 0 ? norm.normalizedPath.slice(qIdx) : '';
+  const threatTarget = normalizedSearch ? `${canonicalPath}${normalizedSearch}` : canonicalPath;
+  const threat = evaluateAgentBehavior(threatTarget, request.headers);
+  if (threat.matchedSignatures.includes('INBOUND_BROTLI_PAYLOAD_CVE_2026_111497')) {
+    return {
+      pathname: canonicalPath,
+      normalizedPath: canonicalPath,
+      blockedResponse: new Response(
+        JSON.stringify(BROTLI_BLOCK_BODY),
+        {
+          status: BROTLI_BLOCK_STATUS,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'Accept-Encoding': SAFE_OUTBOUND_ACCEPT_ENCODING,
+          },
+        }
+      ),
+    };
+  }
+
+  if (threat.classification === 'MALICIOUS_AGENT_BOTNET') {
+    return {
+      pathname: canonicalPath,
+      normalizedPath: canonicalPath,
+      blockedResponse: new Response(
+        JSON.stringify({ error: 'Autonomous offensive agent detected', signatures: threat.matchedSignatures }),
+        { status: 403, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } }
+      ),
+    };
+  }
+
+  return {
+    pathname: canonicalPath,
+    normalizedPath: canonicalPath,
+  };
+}
+
 /**
  * Creates the minimal, manifest-only Next.js middleware.
  *
@@ -103,10 +200,14 @@ const CANARY_KEY_WARNING =
 export function stealthmark(config: StealthMarkNextConfig) {
   const sm = createStealthMark(config);
   const canary = resolveCanarySigner(config);
+  const allowedHosts = normalizeAllowedHosts(config.allowedHosts);
 
   return async function middleware(request: NextLikeRequest, event?: NextLikeFetchEvent): Promise<Response | undefined> {
-    const pathname = request.nextUrl?.pathname ?? new URL(request.url ?? '/', 'http://localhost').pathname;
-    if (isDotfilePath(pathname)) return answerDotfile(sm, canary, request, pathname);
+    const perimeter = evaluatePerimeterOrBlock(request, allowedHosts);
+    if (perimeter.blockedResponse) return perimeter.blockedResponse;
+
+    const { pathname, normalizedPath } = perimeter;
+    if (isDotfilePath(normalizedPath)) return answerDotfile(sm, canary, request, normalizedPath);
     const detection = sm.detect(request.headers);
     const handling = decideAgentHandling(sm, request, detection, pathname);
 
@@ -155,10 +256,14 @@ export function withStealthMark<Req extends NextLikeRequest = NextLikeRequest>(
 ) {
   const sm = createStealthMark(config);
   const canary = resolveCanarySigner(config);
+  const allowedHosts = normalizeAllowedHosts(config.allowedHosts);
 
   return async function middleware(request: Req, event?: NextLikeFetchEvent): Promise<Response | undefined> {
-    const pathname = request.nextUrl?.pathname ?? new URL(request.url ?? '/', 'http://localhost').pathname;
-    if (isDotfilePath(pathname)) return answerDotfile(sm, canary, request, pathname);
+    const perimeter = evaluatePerimeterOrBlock(request, allowedHosts);
+    if (perimeter.blockedResponse) return perimeter.blockedResponse;
+
+    const { pathname, normalizedPath } = perimeter;
+    if (isDotfilePath(normalizedPath)) return answerDotfile(sm, canary, request, normalizedPath);
     const detection = sm.detect(request.headers);
     const handling = decideAgentHandling(sm, request, detection, pathname);
 
@@ -213,15 +318,19 @@ function meterAgentRequest(
   handling: AgentHandling
 ): void {
   const eventType = MANIFEST_PATHS.has(pathname) ? 'agent_manifest' : handling === 'block' ? 'agent_blocked' : 'agent_request';
-  sm.recordAgentEvent({
-    event_type: eventType,
-    agent_identifier: resolveAgentIdentifier(request.headers, detection),
-    metadata: buildEventMetadata({
-      path: resolveMeteredPath(request, pathname),
-      method: request.method ?? 'GET',
-      host: resolveRequestHost(request.headers, { trustForwardedHost: sm.trustForwardedHost }),
-    }),
-  });
+  sm.recordAgentEvent(
+    {
+      event_type: eventType,
+      agent_identifier: resolveAgentIdentifier(request.headers, detection),
+      metadata: buildEventMetadata({
+        path: resolveMeteredPath(request, pathname),
+        method: request.method ?? 'GET',
+        host: resolveRequestHost(request.headers, { trustForwardedHost: sm.trustForwardedHost }),
+      }),
+    },
+    // Middleware has no socket: the per-client cap only gets an address from a trusted X-Forwarded-For.
+    resolveClientAddress(request.headers, { trustForwardedFor: sm.trustForwardedFor })
+  );
 }
 
 /** Manifest paths and explicit `Accept: application/agent+json` always win; then the configured policy decides. */

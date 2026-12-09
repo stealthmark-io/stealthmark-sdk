@@ -127,7 +127,7 @@ describe('@stealthmark/cli — audit command', () => {
       expect(md).toContain('# StealthMark Readiness Audit Report: example.com');
       expect(md).toContain('| Transport & TLS | 3 | 0 | 0 | 0 |');
       expect(md).toContain('#### [PASS] HTTPS Availability');
-      expect(md).toContain('Counts only — no arbitrary 0–100 score assigned.');
+      expect(md).toContain('Deterministic count-based grading derived directly from pass, warn, and fail counts.');
     });
 
     it('escapes the audited site’s title, detail and recommendation, so they cannot add links, markup or lines', () => {
