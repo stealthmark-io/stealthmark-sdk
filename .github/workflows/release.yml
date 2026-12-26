@@ -17,7 +17,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
           cache: npm
       - run: npm ci
       - run: npm run build
@@ -51,21 +50,13 @@ jobs:
         run: npm install -g npm@11.21.2
 
       - name: Publish @stealthmark/core
-        run: npm publish --provenance --access public -w @stealthmark/core
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --loglevel=verbose -w @stealthmark/core
 
       - name: Publish @stealthmark/express
-        run: npm publish --provenance --access public -w @stealthmark/express
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --loglevel=verbose -w @stealthmark/express
 
       - name: Publish @stealthmark/next
-        run: npm publish --provenance --access public -w @stealthmark/next
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --loglevel=verbose -w @stealthmark/next
 
       - name: Publish @stealthmark/cli
-        run: npm publish --provenance --access public -w @stealthmark/cli
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --loglevel=verbose -w @stealthmark/cli
