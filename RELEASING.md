@@ -1,16 +1,20 @@
 # Releasing
 
-The four packages (`@stealthmark/core`, `@stealthmark/express`, `@stealthmark/next`, `@stealthmark/cli`) are released together, with the same version number. Nothing has been published to npm yet: the first release follows these same steps.
+The four packages (`@stealthmark/core`, `@stealthmark/express`, `@stealthmark/next`, `@stealthmark/cli`) are released together, with the same version number.
 
-Pushing a tag that matches `v*` runs [`.github/workflows/release.yml`](./.github/workflows/release.yml). It builds, typechecks and tests, checks that the tag equals every package version, then publishes with `npm publish --provenance --access public` in this order: core, express, next, cli.
+Pushing a tag that matches `v*` runs [`.github/workflows/release.yml`](./.github/workflows/release.yml). It builds, typechecks and tests, checks that the tag equals every package version, installs `npm@11.21.2`, then publishes via npm Trusted Publishing (OIDC) with `npm publish --provenance --access public --loglevel=verbose` in this order: core, express, next, cli.
 
-## Before the first release (once)
+## Trusted Publishing setup (once per package)
 
-1. Create the `@stealthmark` organization on npmjs.com. The scope must exist and the account that owns the token must be allowed to publish to it.
-2. Create an npm access token that can publish `@stealthmark/*` without an interactive one-time password (an automation token, or a granular token with write access to the scope).
-3. Add it to the GitHub repository as the Actions secret `NPM_TOKEN` (Settings, Secrets and variables, Actions). The workflow reads only that secret.
+The workflow uses tokenless GitHub Actions OIDC (`id-token: write`) and does not read `NPM_TOKEN`. Before publishing a new release, confirm on `npmjs.com` (*Package Settings → Trusted Publisher*) that **all four packages** (`@stealthmark/core`, `@stealthmark/express`, `@stealthmark/next`, `@stealthmark/cli`) are linked to:
 
-Provenance needs the workflow permission `id-token: write` (already set) and a public repository whose URL matches the `repository` field in each `package.json` (it does).
+1. **Provider:** GitHub Actions
+2. **Organization or user:** `stealthmark-io`
+3. **Repository:** `stealthmark-sdk`
+4. **Workflow filename:** `release.yml`
+5. **Environment name:** *(leave empty)*
+
+Provenance needs the workflow permission `id-token: write` (already set) and a public repository whose URL matches the `repository` field in each `package.json` (it does). If npm rejects an OIDC token exchange, `--loglevel=verbose` prints the registry error body instead of only `ENEEDAUTH`.
 
 ## Every release
 
@@ -26,19 +30,15 @@ Provenance needs the workflow permission `id-token: write` (already set) and a p
    ```
 
    The `--dry-run` lists what would be in each tarball and publishes nothing.
-5. Commit the bump and push it to main.
-6. Tag and push the tag. Pushing the tag is what publishes:
+5. Open a pull request to `main`, wait for required CI checks to pass, and merge it.
+6. Tag the merged commit on `main` and push only that tag (never `--tags`):
 
    ```bash
-   git tag vX.Y.Z
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
 
 7. Watch the Release run in the Actions tab. When it is green, check `npm view @stealthmark/core version` and that each package page on npmjs.com shows the provenance statement.
-
-## After the first release
-
-Remove the "not published to npm yet" notes from `README.md` and `packages/*/README.md`, and add the npm version badge to `README.md`.
 
 ## If a run fails halfway
 
